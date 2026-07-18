@@ -1,0 +1,12 @@
+node_modules/
+.env
+*.env
+final-report.json
+final-report-*.json
+scan-result.json
+rescan-result.json
+claim-result*.json
+swap-result.json
+force-swap-result*.json
+*-log.txt
+*.log

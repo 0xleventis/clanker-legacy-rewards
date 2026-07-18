@@ -1,0 +1,16 @@
+{
+  "name": "clanker-legacy-rewards",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Scan, claim, and swap Clanker legacy (v0-v3.1) creator fees for a given creator address on Base, via Bankr's Wallet/Agent API.",
+  "type": "module",
+  "scripts": {
+    "scan": "node scan-legacy-rewards.mjs",
+    "claim": "node claim-legacy-rewards.mjs",
+    "swap": "node swap-to-eth.mjs",
+    "force-swap": "node force-swap.mjs"
+  },
+  "dependencies": {
+    "clanker-sdk": "^4.2.18"
+  }
+}
