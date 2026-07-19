@@ -6,12 +6,19 @@
 // there is NO slippage/MEV protection at all: on a token that actually has
 // real liquidity, this can result in a sandwich attack extracting most of the
 // swap's value. Do not point this at a token you haven't already verified is
-// effectively illiquid. Submitted via Bankr's /wallet/submit (same path as claims).
+// effectively illiquid.
 //
-// Usage: RECIPIENT_ADDRESS=0x... BANKR_API_KEY=bk_... node force-swap.mjs
+// Submits either via Bankr's /wallet/submit, or directly with a local private
+// key - whichever is configured. Never accept a private key pasted into a
+// chat - only from an env var or .env file.
+//
+// Usage (Bankr):        RECIPIENT_ADDRESS=0x... BANKR_API_KEY=bk_... node force-swap.mjs
+// Usage (local signer): RECIPIENT_ADDRESS=0x... PRIVATE_KEY=0x... node force-swap.mjs
+// If both are set, PRIVATE_KEY takes priority.
 
 import { readFileSync } from 'node:fs';
-import { createPublicClient, http, parseAbi, encodeFunctionData, formatUnits } from 'viem';
+import { createPublicClient, createWalletClient, http, parseAbi, encodeFunctionData, formatUnits } from 'viem';
+import { privateKeyToAccount } from 'viem/accounts';
 import { base } from 'viem/chains';
 
 const RECIPIENT = process.env.RECIPIENT_ADDRESS;
@@ -24,13 +31,24 @@ const RPC_URL = process.env.RPC_URL || 'https://mainnet.base.org';
 
 const BANKR_API_URL = process.env.BANKR_API_URL || 'https://api.bankr.bot';
 const BANKR_API_KEY = process.env.BANKR_API_KEY;
+const PRIVATE_KEY = process.env.PRIVATE_KEY;
 if (!RECIPIENT || !/^0x[0-9a-fA-F]{40}$/.test(RECIPIENT)) {
   console.error('Set RECIPIENT_ADDRESS to a valid 0x address before running this script.');
   process.exit(1);
 }
-if (!BANKR_API_KEY) {
-  console.error('BANKR_API_KEY is not set in the environment. Aborting before sending anything.');
+if (!BANKR_API_KEY && !PRIVATE_KEY) {
+  console.error('Set either BANKR_API_KEY or PRIVATE_KEY in the environment. Aborting before sending anything.');
   process.exit(1);
+}
+
+let localAccount = null;
+if (PRIVATE_KEY) {
+  localAccount = privateKeyToAccount(PRIVATE_KEY);
+  if (localAccount.address.toLowerCase() !== RECIPIENT.toLowerCase()) {
+    console.error(`PRIVATE_KEY corresponds to ${localAccount.address}, which does not match RECIPIENT_ADDRESS (${RECIPIENT}). Aborting.`);
+    process.exit(1);
+  }
+  console.log(`Using local signer ${localAccount.address} (PRIVATE_KEY takes priority over BANKR_API_KEY when both are set).`);
 }
 
 const factoryAbi = parseAbi(['function getPool(address tokenA, address tokenB, uint24 fee) view returns (address pool)']);
@@ -46,6 +64,9 @@ const routerAbi = parseAbi([
 ]);
 
 const publicClient = createPublicClient({ chain: base, transport: http(RPC_URL, { timeout: 20000 }) });
+const walletClient = localAccount
+  ? createWalletClient({ account: localAccount, chain: base, transport: http(RPC_URL, { timeout: 20000 }) })
+  : null;
 
 const report = JSON.parse(readFileSync(new URL('./final-report.json', import.meta.url), 'utf8'));
 const tokens = report.filter((r) => r.status === 'CLAIMABLE').map((r) => r.token);
@@ -145,6 +166,19 @@ async function readWithRetry(fn) {
 }
 
 async function submitTx({ to, data, chainId }) {
+  if (localAccount) {
+    return submitTxLocal({ to, data, chainId });
+  }
+  return submitTxBankr({ to, data, chainId });
+}
+
+async function submitTxLocal({ to, data, chainId }) {
+  const hash = await walletClient.sendTransaction({ to, data, value: 0n, chain: base });
+  const receipt = await publicClient.waitForTransactionReceipt({ hash, confirmations: 1, timeout: 60000 });
+  return { success: receipt.status === 'success', transactionHash: hash, status: receipt.status, blockNumber: receipt.blockNumber.toString(), chainId };
+}
+
+async function submitTxBankr({ to, data, chainId }) {
   let lastErr;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {

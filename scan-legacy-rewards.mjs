@@ -1,11 +1,17 @@
 // Read-only scan. No wallet, no API key, no transactions sent.
 //
 // For every legacy (Clanker v0-v3.1) token where CREATOR_ADDRESS is recorded as
-// the creator in Clanker's bundled snapshot, checks:
-//   - whether the creator record is already initialized on ClankerSafeErc20Spender
-//   - whether either known Safe holds a nonzero balance of that token
-// Prints a JSON report (to stdout) of what's actually claimable, including the
-// Merkle proof needed for the init step. Progress/diagnostics go to stderr.
+// the creator in Clanker's bundled snapshot, checks TWO separate, independent
+// reward mechanisms:
+//   1. ClankerSafeErc20Spender (Merkle-proof creator registry) - token-denominated
+//      creator fees held in a Safe wallet. Requires an init step before transfer.
+//   2. Standard factory.claimRewards(token) (v2/v3/v3.1) - Uniswap V3 LP trading
+//      fees, claimed directly with no init step. This is checked for every token
+//      that doesn't already have a claimable balance under mechanism 1, since the
+//      two are independent (a token can have real value in one, both, or neither).
+// Prints a JSON report (to stdout) of what's actually claimable under either
+// mechanism, including the Merkle proof needed for the mechanism-1 init step.
+// Progress/diagnostics go to stderr.
 //
 // Required env: CREATOR_ADDRESS (the 0x address to look up legacy tokens for)
 // Optional env: RPC_URL (defaults to https://mainnet.base.org)
@@ -35,12 +41,21 @@ const KNOWN_SAFES = [
 ];
 const ZERO = '0x0000000000000000000000000000000000000000';
 
+// Factories for the second, independent reward mechanism: standard Uniswap V3 LP
+// trading fees, claimed via factory.claimRewards(token) directly (no init step).
+const LP_FEE_FACTORIES = {
+  v2: '0x732560fa1d1A76350b1A500155BA978031B53833',
+  v3: '0x375C15db32D28cEcdcAB5C03Ab889bf15cbD2c5E',
+  v3_1: '0x2A787b2362021cC3eEa3C24C4748a6cD5B687382',
+};
+
 const spenderAbi = parseAbi(['function tokenCreator(address token) view returns (address creator)']);
 const erc20Abi = parseAbi([
   'function balanceOf(address account) view returns (uint256)',
   'function decimals() view returns (uint8)',
   'function symbol() view returns (string)',
 ]);
+const lpClaimAbi = parseAbi(['function claimRewards(address token) nonpayable']);
 
 const publicClient = createPublicClient({
   chain: base,
@@ -105,6 +120,30 @@ async function readWithRetry(fn) {
     }
   }
   throw lastErr;
+}
+
+// Checks the second, independent reward mechanism (standard LP trading fees).
+// Returns the factory version key if claimRewards(token) would succeed for
+// CREATOR, or null if none of the known factories recognize/authorize it.
+// A successful simulation does NOT guarantee a nonzero payout - the actual
+// claim may still yield zero if nothing has accrued. Callers should attempt
+// the claim and diff balances before/after to know the real amount.
+async function checkLpFeePath(token) {
+  for (const [version, factory] of Object.entries(LP_FEE_FACTORIES)) {
+    try {
+      await publicClient.simulateContract({
+        address: factory,
+        abi: lpClaimAbi,
+        functionName: 'claimRewards',
+        args: [token],
+        account: CREATOR,
+      });
+      return version;
+    } catch {
+      // not this version, not authorized, or nothing to claim - try next
+    }
+  }
+  return null;
 }
 
 async function classify(token, onchainCreator, balances) {
@@ -186,7 +225,29 @@ if (needsRetry.length > 0) {
   }
 }
 
+// Pass 3: check the second, independent LP-fee reward mechanism for every token,
+// regardless of its mechanism-1 status - the two are unrelated, so a token can
+// have real value in one, both, or neither. A successful simulation just means
+// the claim call would go through; it does not guarantee a nonzero payout.
+console.error(`\nChecking LP-fee claim path (factory.claimRewards) for all ${tokens.length} tokens...`);
+let lpFeeFoundCount = 0;
+for (const [i, entry] of report.entries()) {
+  const version = await checkLpFeePath(entry.token);
+  if (version) {
+    entry.lpFeeFactory = version;
+    lpFeeFoundCount++;
+  }
+  if ((i + 1) % 20 === 0 || i === report.length - 1) {
+    console.error(`  ${i + 1}/${report.length}`);
+  }
+  await new Promise((r) => setTimeout(r, 150));
+}
+
 const claimable = report.filter((r) => r.status === 'CLAIMABLE');
 const failed = report.filter((r) => r.status === 'ERROR');
-console.error(`\nDone. ${claimable.length} of ${tokens.length} tokens have a claimable balance. ${failed.length} could not be resolved.`);
+console.error(
+  `\nDone. ${claimable.length} of ${tokens.length} tokens have a claimable Safe balance. ` +
+    `${lpFeeFoundCount} have an LP-fee claim path available (payout not guaranteed nonzero). ` +
+    `${failed.length} could not be resolved.`
+);
 console.log(JSON.stringify(report, null, 2));
